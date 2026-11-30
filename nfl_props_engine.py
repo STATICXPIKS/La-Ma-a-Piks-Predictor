@@ -4,6 +4,7 @@ import time
 import unicodedata
 import requests
 from kambi_feed import obtener_player_props_kambi
+from api_service import get_nfl_real_dataset
 
 EQUIPOS_NFL_ESPN = {
     "Arizona Cardinals": ("ari", "22"), "Atlanta Falcons": ("atl", "1"), "Baltimore Ravens": ("bal", "33"),
@@ -35,10 +36,12 @@ def _normalizar_nombre(nombre: str) -> str:
 
 def _obtener_stats_equipo_nfl(team_id: str, abbr: str):
     ahora = time.time()
-    if team_id in _CACHE_STATS_NFL and (ahora - _CACHE_STATS_NFL[team_id][0] < 1800):
-        return _CACHE_STATS_NFL[team_id][1]
+    cache_key = f"v2_{team_id}"
+    if cache_key in _CACHE_STATS_NFL and (ahora - _CACHE_STATS_NFL[cache_key][0] < 1800):
+        return _CACHE_STATS_NFL[cache_key][1]
 
     jugadores = {}
+    jugadores_baja = set()
 
     url_roster = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/teams/{team_id}/roster"
     try:
@@ -48,8 +51,18 @@ def _obtener_stats_equipo_nfl(team_id: str, abbr: str):
                 lista_ath = grupo.get("items", [grupo]) if isinstance(grupo, dict) else []
                 for ath in lista_ath:
                     nom = ath.get("displayName") or ath.get("fullName")
-                    if nom:
-                        jugadores[_normalizar_nombre(nom)] = {"nombre": nom, "equipo": abbr.upper()}
+                    if not nom:
+                        continue
+                    key = _normalizar_nombre(nom)
+                    injuries = ath.get("injuries", [])
+                    esta_fuera = any(
+                        any(tag in str(inj.get("status", "")).lower() for tag in ["out", "injured reserve", "ir", "doubtful"])
+                        for inj in injuries
+                    )
+                    if esta_fuera:
+                        jugadores_baja.add(key)
+                        continue
+                    jugadores[key] = {"nombre": nom, "equipo": abbr.upper()}
     except Exception:
         pass
 
@@ -92,6 +105,8 @@ def _obtener_stats_equipo_nfl(team_id: str, abbr: str):
 
                     if nom and total_val > 0:
                         key = _normalizar_nombre(nom)
+                        if key in jugadores_baja:
+                            continue
                         if key not in jugadores:
                             jugadores[key] = {"nombre": nom, "equipo": abbr.upper()}
                         es_acumulado = ("pergame" not in c_name) and (
@@ -103,11 +118,11 @@ def _obtener_stats_equipo_nfl(team_id: str, abbr: str):
         print(f"Error stats NFL {abbr}: {e}")
 
     if jugadores:
-        _CACHE_STATS_NFL[team_id] = (ahora, jugadores)
+        _CACHE_STATS_NFL[cache_key] = (ahora, jugadores)
     return jugadores
 
 
-def _evaluar_prop_nfl(p_casino: dict, stats_equipos: dict, abbr_defecto: str):
+def _evaluar_prop_nfl(p_casino: dict, stats_equipos: dict, abbr_defecto: str, es_playoffs: bool):
     jugador_raw = p_casino["jugador"]
     tipo = p_casino["tipo_prop"]
     linea = float(p_casino["linea"])
@@ -123,8 +138,20 @@ def _evaluar_prop_nfl(p_casino: dict, stats_equipos: dict, abbr_defecto: str):
                 datos_atleta = v
                 break
 
-    equipo_abbr = datos_atleta["equipo"] if datos_atleta else abbr_defecto
-    nombre_final = datos_atleta["nombre"] if datos_atleta else jugador_raw
+    if not datos_atleta:
+        return None
+
+    equipo_abbr = datos_atleta["equipo"]
+    nombre_final = datos_atleta["nombre"]
+
+    media_real = float(datos_atleta.get(tipo, 0))
+    if media_real <= 0:
+        return None
+
+    # En Playoffs el volumen ofensivo de estrellas titulares sube ~3% pero las defensas son más cerradas
+    media_adj = media_real * (1.02 if es_playoffs else 1.0)
+    if abs(media_adj - linea) > max(12.0, media_adj * 0.42):
+        return None
 
     imp_over = 1.0 / c_over
     imp_under = 1.0 / c_under
@@ -132,32 +159,25 @@ def _evaluar_prop_nfl(p_casino: dict, stats_equipos: dict, abbr_defecto: str):
     prob_mkt_over = imp_over / suma_imp
     prob_mkt_under = imp_under / suma_imp
 
-    media_real = datos_atleta.get(tipo, 0) if datos_atleta else 0
-    if media_real > 0:
-        sigma = max(1.8, media_real * 0.27)
-        z = (linea - media_real) / sigma
-        p_stat_under = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
-        p_stat_over = 1.0 - p_stat_under
+    sigma = max(2.1, media_adj * 0.30)
+    z = (linea - media_adj) / sigma
+    p_stat_under = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+    p_stat_over = 1.0 - p_stat_under
 
-        prob_over = (p_stat_over * 0.65) + (prob_mkt_over * 0.35)
-        prob_under = (p_stat_under * 0.65) + (prob_mkt_under * 0.35)
-        proy_num = media_real
-    else:
-        prob_over = prob_mkt_over * 1.05 if c_over >= 1.83 else prob_mkt_over
-        prob_under = prob_mkt_under * 1.05 if c_under >= 1.83 else prob_mkt_under
-        proy_num = linea + (1.0 if prob_over >= prob_under else -1.0)
+    prob_over = (p_stat_over * 0.65) + (prob_mkt_over * 0.35)
+    prob_under = (p_stat_under * 0.65) + (prob_mkt_under * 0.35)
 
     ev_over = (prob_over * c_over) - 1.0
     ev_under = (prob_under * c_under) - 1.0
 
-    if ev_over >= ev_under and ev_over > 0.005 and prob_over >= 0.51:
+    if ev_over >= ev_under and 0.03 <= ev_over <= 0.18 and prob_over >= 0.54:
         lado, prob_sel, cuota_sel, ev_sel = "MÁS DE", prob_over, c_over, ev_over
-    elif ev_under > 0.005 and prob_under >= 0.51:
+    elif 0.03 <= ev_under <= 0.18 and prob_under >= 0.54:
         lado, prob_sel, cuota_sel, ev_sel = "MENOS DE", prob_under, c_under, ev_under
     else:
         return None
 
-    proy = int(round(proy_num))
+    proy = int(round(media_adj))
     if lado == "MÁS DE" and proy <= linea:
         proy = int(math.ceil(linea))
     elif lado == "MENOS DE" and proy >= linea:
@@ -183,6 +203,9 @@ def obtener_mejores_props_nfl(local: str, visitante: str, top_n: int = 6):
     if not d_loc or not d_vis:
         return []
 
+    dataset = get_nfl_real_dataset()
+    es_playoffs = bool(dataset.get("es_playoffs", False))
+
     stats_equipos = {
         **_obtener_stats_equipo_nfl(d_loc[1], d_loc[0]),
         **_obtener_stats_equipo_nfl(d_vis[1], d_vis[0])
@@ -192,24 +215,23 @@ def obtener_mejores_props_nfl(local: str, visitante: str, top_n: int = 6):
     candidatas = []
     if props_casino:
         for p in props_casino:
-            res = _evaluar_prop_nfl(p, stats_equipos, d_loc[0].upper())
+            res = _evaluar_prop_nfl(p, stats_equipos, d_loc[0].upper(), es_playoffs)
             if res:
                 candidatas.append(res)
 
-    # Respaldo estadístico real de ESPN si el casino aún no abre props para ese día
     if not candidatas and stats_equipos:
         for ath in stats_equipos.values():
             for tipo in ["Yardas Pase", "Yardas Acarreo", "Yardas Recepción", "Recepciones"]:
                 media = ath.get(tipo, 0)
-                if media <= 3.0:
+                if media <= 3.5:
                     continue
-                linea_est = math.floor(media * 0.87) + 0.5
-                sigma = max(1.8, media * 0.25)
+                linea_est = math.floor(media * 0.89) + 0.5
+                sigma = max(2.0, media * 0.28)
                 z = (linea_est - media) / sigma
                 prob_over = 1.0 - (0.5 * (1.0 + math.erf(z / math.sqrt(2.0))))
-                if prob_over >= 0.58:
-                    cuota_ref = round(max(1.65, min(1.95, (1.0 / prob_over) * 1.06)), 2)
-                    ev_ref = (prob_over * cuota_ref) - 1.0
+                if prob_over >= 0.57:
+                    cuota_ref = round(max(1.65, min(1.95, (1.0 / prob_over) * 1.05)), 2)
+                    ev_ref = min(0.16, (prob_over * cuota_ref) - 1.0)
                     candidatas.append({
                         "jugador": ath["nombre"],
                         "equipo_abbr": ath["equipo"],
