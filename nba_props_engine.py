@@ -45,6 +45,67 @@ def _seleccionar_split_temporada(splits: list) -> list:
     return splits[0].get("stats", [])
 
 
+def _obtener_forma_reciente_nba(athlete_id: str) -> dict:
+    """Extrae los últimos 7 partidos reales (gamelog) para capturar cambios recientes de rol o minutos."""
+    url = f"https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/gamelog"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=4)
+        if r.status_code != 200:
+            return {}
+        data = r.json()
+        labels = [str(x).upper() for x in data.get("labels", [])]
+        if not labels:
+            return {}
+
+        idx_pts = labels.index("PTS") if "PTS" in labels else -1
+        idx_reb = labels.index("REB") if "REB" in labels else -1
+        idx_ast = labels.index("AST") if "AST" in labels else -1
+        idx_min = labels.index("MIN") if "MIN" in labels else -1
+        if idx_pts < 0:
+            return {}
+
+        pts_l, reb_l, ast_l, min_l = [], [], [], []
+        for st in data.get("seasonTypes", []):
+            for cat in st.get("categories", []):
+                for ev in cat.get("events", []):
+                    stats = ev.get("stats", [])
+                    if len(stats) <= idx_pts:
+                        continue
+                    try:
+                        m_val = float(str(stats[idx_min]).split(":")[0]) if idx_min >= 0 else 25.0
+                        if m_val < 10.0:
+                            continue
+                        pts_l.append(float(stats[idx_pts]))
+                        if idx_reb >= 0 and len(stats) > idx_reb:
+                            reb_l.append(float(stats[idx_reb]))
+                        if idx_ast >= 0 and len(stats) > idx_ast:
+                            ast_l.append(float(stats[idx_ast]))
+                        min_l.append(m_val)
+                    except (ValueError, TypeError):
+                        continue
+                    if len(pts_l) >= 7:
+                        break
+                if len(pts_l) >= 7:
+                    break
+            if len(pts_l) >= 7:
+                break
+
+        if len(pts_l) >= 3:
+            p_avg = sum(pts_l) / len(pts_l)
+            r_avg = (sum(reb_l) / len(reb_l)) if reb_l else 0.0
+            a_avg = (sum(ast_l) / len(ast_l)) if ast_l else 0.0
+            return {
+                "rec_pts": p_avg,
+                "rec_reb": r_avg,
+                "rec_ast": a_avg,
+                "rec_pra": p_avg + r_avg + a_avg,
+                "rec_min": (sum(min_l) / len(min_l)) if min_l else 24.0
+            }
+    except Exception:
+        pass
+    return {}
+
+
 def _obtener_promedios_atleta_nba(athlete_id: str) -> dict:
     url = f"https://site.web.api.espn.com/apis/common/v3/sports/basketball/nba/athletes/{athlete_id}/overview"
     res = {}
@@ -80,6 +141,14 @@ def _obtener_promedios_atleta_nba(athlete_id: str) -> dict:
             elif col_low in ["avgthreepointfieldgoalsmade", "3pm"]:
                 res["Triples"] = round(val, 1)
 
+        rec = _obtener_forma_reciente_nba(athlete_id)
+        if rec:
+            # Ponderación dinámica: 58% forma reciente (últimos 7 juegos) + 42% promedio de temporada
+            res["Puntos"] = round((rec["rec_pts"] * 0.58) + (res.get("Puntos", rec["rec_pts"]) * 0.42), 1)
+            res["Rebotes"] = round((rec["rec_reb"] * 0.58) + (res.get("Rebotes", rec["rec_reb"]) * 0.42), 1)
+            res["Asistencias"] = round((rec["rec_ast"] * 0.58) + (res.get("Asistencias", rec["rec_ast"]) * 0.42), 1)
+            res["MPG"] = round((rec["rec_min"] * 0.65) + (res.get("MPG", rec["rec_min"]) * 0.35), 1)
+
         pts = res.get("Puntos", 0.0)
         reb = res.get("Rebotes", 0.0)
         ast = res.get("Asistencias", 0.0)
@@ -93,7 +162,7 @@ def _obtener_promedios_atleta_nba(athlete_id: str) -> dict:
 
 def _obtener_stats_reales_nba(team_id: str, abbr: str):
     ahora = time.time()
-    cache_key = f"v3_{team_id}"
+    cache_key = f"v4_{team_id}"
     if cache_key in _CACHE_STATS_NBA and (ahora - _CACHE_STATS_NBA[cache_key][0] < 3600):
         return _CACHE_STATS_NBA[cache_key][1]
 
@@ -108,7 +177,10 @@ def _obtener_stats_reales_nba(team_id: str, abbr: str):
                 if not isinstance(ath, dict):
                     continue
                 injuries = ath.get("injuries", [])
-                esta_fuera = any("out" in str(inj.get("status", "")).lower() for inj in injuries)
+                esta_fuera = any(
+                    any(tag in str(inj.get("status", "")).lower() for tag in ["out", "doubtful"])
+                    for inj in injuries
+                )
                 if esta_fuera:
                     continue
                 nom = ath.get("displayName") or ath.get("fullName")
@@ -133,7 +205,7 @@ def _obtener_stats_reales_nba(team_id: str, abbr: str):
 
                     gp = proms.get("GP", 10)
                     mpg = proms.get("MPG", 20.0)
-                    if gp < 4 or mpg < 16.0:
+                    if gp < 4 or mpg < 18.0:
                         continue
 
                     key = _normalizar_nombre(nom)
@@ -165,12 +237,9 @@ def _buscar_atleta_exacto(jugador_raw: str, stats_totales: dict):
 
 
 def _construir_contexto_partido_nba(abbr_loc: str, abbr_vis: str) -> dict:
-    """
-    Extrae en vivo desde api_service.py el Pace proyectado del enfrentamiento,
-    la eficiencia defensiva (DRtg) de cada rival y el cansancio Back-to-Back.
-    """
     dataset = get_nba_real_dataset()
     equipos = dataset.get("equipos", {})
+    es_playoffs = bool(dataset.get("es_playoffs", False))
 
     if equipos:
         media_liga_pace = sum(e.get("pace", 99.0) for e in equipos.values()) / len(equipos)
@@ -179,12 +248,14 @@ def _construir_contexto_partido_nba(abbr_loc: str, abbr_vis: str) -> dict:
         media_liga_pace = 99.0
         media_liga_drtg = 114.0
 
-    s_loc = equipos.get(abbr_loc, {"pace": media_liga_pace, "drtg": media_liga_drtg, "home_drtg": media_liga_drtg, "gp": 10, "jugo_ayer": False})
-    s_vis = equipos.get(abbr_vis, {"pace": media_liga_pace, "drtg": media_liga_drtg, "road_drtg": media_liga_drtg, "gp": 10, "jugo_ayer": False})
+    s_loc = equipos.get(abbr_loc, {"pace": media_liga_pace, "drtg": media_liga_drtg, "home_drtg": media_liga_drtg, "gp": 10, "jugo_ayer": False, "ajuste_pts_bajas": 0.0})
+    s_vis = equipos.get(abbr_vis, {"pace": media_liga_pace, "drtg": media_liga_drtg, "road_drtg": media_liga_drtg, "gp": 10, "jugo_ayer": False, "ajuste_pts_bajas": 0.0})
 
-    # Ritmo proyectado del duelo específico entre Local y Visitante
     pace_puro = s_loc.get("pace", media_liga_pace) + s_vis.get("pace", media_liga_pace) - media_liga_pace
-    pace_partido = max(92.0, min(106.0, (pace_puro * 0.85) + (media_liga_pace * 0.15)))
+    pace_partido = (pace_puro * 0.80) + (media_liga_pace * 0.20)
+    if es_playoffs:
+        pace_partido *= 0.965
+    pace_partido = max(91.0, min(105.5, pace_partido))
 
     w_split_loc = min(0.32, s_loc.get("gp", 10) / 75.0)
     w_split_vis = min(0.32, s_vis.get("gp", 10) / 75.0)
@@ -194,22 +265,26 @@ def _construir_contexto_partido_nba(abbr_loc: str, abbr_vis: str) -> dict:
 
     def _factores_equipo(s_propio: dict, drtg_rival: float, es_visitante: bool) -> dict:
         pace_propio = max(90.0, float(s_propio.get("pace", media_liga_pace)))
-        ratio_pace = max(0.93, min(1.07, pace_partido / pace_propio))
-        ratio_def = max(0.92, min(1.08, drtg_rival / max(95.0, media_liga_drtg)))
+        ratio_pace = max(0.94, min(1.06, pace_partido / pace_propio))
+        ratio_def = max(0.93, min(1.07, drtg_rival / max(95.0, media_liga_drtg)))
 
-        if s_propio.get("jugo_ayer"):
-            factor_b2b = 0.965 if es_visitante else 0.975
+        if s_propio.get("jugo_ayer") and not es_playoffs:
+            factor_b2b = 0.968 if es_visitante else 0.978
         else:
             factor_b2b = 1.0
 
+        # En Playoffs los titulares juegan ~6% más minutos por rotación corta
+        factor_min_playoffs = 1.055 if es_playoffs else 1.0
+
         return {
-            "mult_pts": ratio_pace * (1.0 + (ratio_def - 1.0) * 0.85) * factor_b2b,
-            "mult_ast": ratio_pace * (1.0 + (ratio_def - 1.0) * 0.75) * factor_b2b,
-            # Una defensa permisiva (ratio_def > 1) permite más tiros anotados y deja ligeramente menos rebotes defensivos
-            "mult_reb": (1.0 + (ratio_pace - 1.0) * 0.75) * (1.0 - (ratio_def - 1.0) * 0.35) * factor_b2b
+            "tiene_bajas": float(s_propio.get("ajuste_pts_bajas", 0.0)) <= -2.5,
+            "mult_pts": ratio_pace * (1.0 + (ratio_def - 1.0) * 0.70) * factor_b2b * factor_min_playoffs,
+            "mult_ast": ratio_pace * (1.0 + (ratio_def - 1.0) * 0.65) * factor_b2b * factor_min_playoffs,
+            "mult_reb": (1.0 + (ratio_pace - 1.0) * 0.65) * (1.0 - (ratio_def - 1.0) * 0.30) * factor_b2b * factor_min_playoffs
         }
 
     return {
+        "es_playoffs": es_playoffs,
         "pace_partido": round(pace_partido, 1),
         abbr_loc: _factores_equipo(s_loc, drtg_vis_eff, es_visitante=False),
         abbr_vis: _factores_equipo(s_vis, drtg_loc_eff, es_visitante=True)
@@ -217,10 +292,6 @@ def _construir_contexto_partido_nba(abbr_loc: str, abbr_vis: str) -> dict:
 
 
 def _calcular_proyeccion_contextual(datos_atleta: dict, tipo: str, contexto_partido: dict) -> float:
-    """
-    Ajusta los promedios individuales de ESPN al Pace proyectado del duelo,
-    a la eficiencia defensiva del rival y al descanso/fatiga Back-to-Back.
-    """
     equipo = datos_atleta.get("equipo", "")
     factores = contexto_partido.get(equipo, {"mult_pts": 1.0, "mult_ast": 1.0, "mult_reb": 1.0})
 
@@ -241,14 +312,14 @@ def _calcular_proyeccion_contextual(datos_atleta: dict, tipo: str, contexto_part
 
 def _parametros_dispersion_nba(tipo: str, media_ajustada: float) -> float:
     if tipo == "Puntos":
-        return max(3.0, media_ajustada * 0.34)
+        return max(3.6, media_ajustada * 0.38)
     if tipo == "Rebotes":
-        return max(1.7, media_ajustada * 0.38)
+        return max(2.1, media_ajustada * 0.44)
     if tipo == "Asistencias":
-        return max(1.5, media_ajustada * 0.42)
+        return max(1.9, media_ajustada * 0.48)
     if tipo == "P+R+A":
-        return max(4.0, media_ajustada * 0.28)
-    return max(1.6, media_ajustada * 0.35)
+        return max(4.8, media_ajustada * 0.32)
+    return max(2.0, media_ajustada * 0.40)
 
 
 def _evaluar_prop_nba(p_casino: dict, stats_totales: dict, contexto_partido: dict):
@@ -261,38 +332,52 @@ def _evaluar_prop_nba(p_casino: dict, stats_totales: dict, contexto_partido: dic
     c_over = float(p_casino["cuota_over"])
     c_under = float(p_casino.get("cuota_under") or 1.90)
 
+    # Evitar líneas micro altamente volátiles (ej. 2.5 asistencias o 3.5 rebotes)
+    min_linea_mercado = {"Puntos": 8.5, "Rebotes": 4.5, "Asistencias": 3.5, "P+R+A": 13.5}
+    if linea < min_linea_mercado.get(tipo, 4.5):
+        return None
+
     datos_atleta = _buscar_atleta_exacto(jugador_raw, stats_totales)
     if not datos_atleta:
-        return None
-
-    media_base = float(datos_atleta.get(tipo, 0.0))
-    min_requerido = 10.0 if tipo == "P+R+A" else 3.0
-    if media_base < min_requerido:
-        return None
-
-    # Proyección contextualizada por Pace del duelo, defensa rival y Back-to-Back
-    media_ajustada = _calcular_proyeccion_contextual(datos_atleta, tipo, contexto_partido)
-
-    tolerancia_cambio_rol = max(6.0, media_ajustada * 0.50)
-    if abs(media_ajustada - linea) > tolerancia_cambio_rol:
         return None
 
     equipo_abbr = datos_atleta["equipo"]
     nombre_final = datos_atleta["nombre"]
 
-    # Probabilidad estadística pura derivada de la proyección contextualizada (sin tocar cuotas del casino)
+    media_base = float(datos_atleta.get(tipo, 0.0))
+    min_requerido = 12.5 if tipo == "P+R+A" else 3.5
+    if media_base < min_requerido:
+        return None
+
+    media_ajustada = _calcular_proyeccion_contextual(datos_atleta, tipo, contexto_partido)
+
+    # Si la línea del casino difiere >35% de nuestra media, indica cambio brusco de titularidad/lesión tardía
+    tolerancia_cambio_rol = max(4.5, media_ajustada * 0.35)
+    if abs(media_ajustada - linea) > tolerancia_cambio_rol:
+        return None
+
     sigma = _parametros_dispersion_nba(tipo, media_ajustada)
     z = (linea - media_ajustada) / sigma
-    prob_under = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
-    prob_over = 1.0 - prob_under
+    p_stat_under = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+    p_stat_over = 1.0 - p_stat_under
 
-    # Las cuotas del casino intervienen únicamente al final para calcular +EV
+    # Calibración Bayesiana contra mercado (evita trampas de líneas infladas por bajas tardías)
+    inv_o, inv_u = 1.0 / c_over, 1.0 / c_under
+    mkt_over = inv_o / (inv_o + inv_u)
+    mkt_under = inv_u / (inv_o + inv_u)
+
+    prob_over = (p_stat_over * 0.66) + (mkt_over * 0.34)
+    prob_under = (p_stat_under * 0.66) + (mkt_under * 0.34)
+
+    # Si el equipo tiene bajas importantes, bloquear MENOS DE en compañeros que pueden absorber volumen
+    tiene_bajas_equipo = contexto_partido.get(equipo_abbr, {}).get("tiene_bajas", False)
+
     ev_over = (prob_over * c_over) - 1.0
     ev_under = (prob_under * c_under) - 1.0
 
-    if ev_over >= ev_under and 0.03 <= ev_over <= 0.28 and prob_over >= 0.55:
+    if ev_over >= ev_under and 0.04 <= ev_over <= 0.18 and prob_over >= 0.55:
         lado, prob_sel, cuota_sel, ev_sel = "MÁS DE", prob_over, c_over, ev_over
-    elif 0.03 <= ev_under <= 0.28 and prob_under >= 0.55:
+    elif not tiene_bajas_equipo and 0.04 <= ev_under <= 0.18 and prob_under >= 0.55:
         lado, prob_sel, cuota_sel, ev_sel = "MENOS DE", prob_under, c_under, ev_under
     else:
         return None
@@ -336,7 +421,7 @@ def _seleccionar_top_diversificado(candidatas: list, top_n: int) -> list:
     jugadores_usados = set()
     mercados_cubiertos = set()
 
-    for tipo_objetivo in ["P+R+A", "Puntos", "Asistencias", "Rebotes"]:
+    for tipo_objetivo in ["P+R+A", "Puntos", "Rebotes", "Asistencias"]:
         for c in unicas_por_mercado:
             jug_key = _normalizar_nombre(c["jugador"])
             if jug_key in jugadores_usados:
@@ -389,18 +474,18 @@ def obtener_mejores_props_nba(local: str, visitante: str, top_n: int = 6):
 
     if not candidatas and stats_totales:
         for ath in stats_totales.values():
-            for tipo, min_val in [("P+R+A", 16.0), ("Puntos", 11.0), ("Rebotes", 5.5), ("Asistencias", 4.5)]:
+            for tipo, min_val in [("P+R+A", 18.0), ("Puntos", 13.0), ("Rebotes", 6.0), ("Asistencias", 4.5)]:
                 media_base = float(ath.get(tipo, 0.0))
                 if media_base < min_val:
                     continue
                 media_adj = _calcular_proyeccion_contextual(ath, tipo, contexto_partido)
-                linea_est = math.floor(media_adj * 0.90) + 0.5
+                linea_est = math.floor(media_adj * 0.91) + 0.5
                 sigma = _parametros_dispersion_nba(tipo, media_adj)
                 z = (linea_est - media_adj) / sigma
                 prob_over = 1.0 - (0.5 * (1.0 + math.erf(z / math.sqrt(2.0))))
                 if prob_over >= 0.57:
-                    cuota_ref = round(max(1.58, min(1.91, (1.0 / prob_over) * 1.04)), 2)
-                    ev_ref = (prob_over * cuota_ref) - 1.0
+                    cuota_ref = round(max(1.62, min(1.91, (1.0 / prob_over) * 1.05)), 2)
+                    ev_ref = min(0.16, (prob_over * cuota_ref) - 1.0)
                     candidatas.append({
                         "jugador": ath["nombre"],
                         "equipo_abbr": ath["equipo"],
