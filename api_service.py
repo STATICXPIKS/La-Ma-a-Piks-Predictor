@@ -27,6 +27,38 @@ def set_cached(key: str, data):
     _CACHE[key] = {"time": time.time(), "data": data}
 
 
+def detectar_etapa_liga_espn(deporte_path: str) -> bool:
+    """
+    Detecta en vivo desde ESPN si la liga está en Playoffs / Postemporada (season.type == 3).
+    deporte_path: 'basketball/nba', 'hockey/nhl', 'football/nfl'
+    """
+    cache_key = f"stage_{deporte_path}"
+    cached = fetch_cached(cache_key, ttl=3600)
+    if cached is not None:
+        return cached
+
+    es_playoffs = False
+    try:
+        url = f"https://site.api.espn.com/apis/site/v2/sports/{deporte_path}/scoreboard"
+        r = requests.get(url, headers=HEADERS_API, timeout=4)
+        if r.status_code == 200:
+            data = r.json()
+            season_type = data.get("season", {}).get("type", 2)
+            if int(season_type) == 3:
+                es_playoffs = True
+            else:
+                for ev in data.get("events", []):
+                    st = ev.get("season", {}).get("type", 2)
+                    if int(st) == 3:
+                        es_playoffs = True
+                        break
+    except Exception:
+        pass
+
+    set_cached(cache_key, es_playoffs)
+    return es_playoffs
+
+
 def get_live_weather(ciudad: str):
     """Clima real en vivo por ciudad desde OpenWeatherMap (temp, viento y condición lluvia/nieve)."""
     cached = fetch_cached(f"weather_v2_{ciudad}", ttl=1800)
@@ -101,7 +133,7 @@ def _combinar_temporadas_dinamico(stats_pasada: dict, stats_actual: dict, juegos
 
 
 # =====================================================================
-# 1. NHL: TEMPORADA PASADA + ACTUAL REALES (SV%, PP%, PK%, TIROS, ELO DINÁMICO)
+# 1. NHL: TEMPORADA PASADA + ACTUAL, VENTANA L10 Y DETECCIÓN DE PLAYOFFS
 # =====================================================================
 def _obtener_stats_avanzadas_nhl(season_id: int) -> dict:
     url = (
@@ -189,7 +221,9 @@ def _parsear_standings_nhl(url: str) -> dict:
                     "home_ga_pg": float(st.get("homeGoalsAgainst", 0)) / home_gp,
                     "road_gf_pg": float(st.get("roadGoalsFor", 0)) / road_gp,
                     "road_ga_pg": float(st.get("roadGoalsAgainst", 0)) / road_gp,
-                    "l10_pct": int(st.get("l10Wins", 5)) / l10_gp
+                    "l10_pct": int(st.get("l10Wins", 5)) / l10_gp,
+                    "l10_gf_pg": float(st.get("l10GoalsFor", 0)) / l10_gp if st.get("l10GoalsFor") is not None else float(st.get("goalFor", 0)) / gp,
+                    "l10_ga_pg": float(st.get("l10GoalsAgainst", 0)) / l10_gp if st.get("l10GoalsAgainst") is not None else float(st.get("goalAgainst", 0)) / gp,
                 }
     except Exception as e:
         print(f"Error NHL Standings ({url}): {e}")
@@ -197,9 +231,11 @@ def _parsear_standings_nhl(url: str) -> dict:
 
 
 def get_nhl_real_dataset():
-    cached = fetch_cached("nhl_real_dataset_full_v6", ttl=3600)
+    cached = fetch_cached("nhl_real_dataset_full_v7", ttl=3600)
     if cached:
         return cached
+
+    es_playoffs = detectar_etapa_liga_espn("hockey/nhl")
 
     hoy = datetime.utcnow()
     anio_fin_actual = hoy.year + 1 if hoy.month >= 9 else hoy.year
@@ -253,6 +289,7 @@ def get_nhl_real_dataset():
 
     norm_map = {"LA": "LAK", "NJ": "NJD", "SJ": "SJS", "TB": "TBL", "UTAH": "UTA"}
     elo_dinamico = {abbr: 1500.0 for abbr in equipos.keys()}
+    historial_goles_l10 = {abbr: {"gf": [], "ga": []} for abbr in equipos.keys()}
 
     for fecha_str in fechas_a_consultar:
         try:
@@ -286,6 +323,11 @@ def get_nhl_real_dataset():
                     elo_dinamico[h_abbr] = elo_h + k_factor * (home_win - exp_h)
                     elo_dinamico[a_abbr] = elo_a + k_factor * ((1 - home_win) - (1.0 - exp_h))
 
+                    historial_goles_l10[h_abbr]["gf"].append(h_score)
+                    historial_goles_l10[h_abbr]["ga"].append(a_score)
+                    historial_goles_l10[a_abbr]["gf"].append(a_score)
+                    historial_goles_l10[a_abbr]["ga"].append(h_score)
+
                     partidos_historicos.append({
                         "home": h_abbr,
                         "away": a_abbr,
@@ -299,15 +341,23 @@ def get_nhl_real_dataset():
     for abbr, elo_val in elo_dinamico.items():
         if abbr in equipos:
             equipos[abbr]["elo"] = round(elo_val, 1)
+            rec_gf = historial_goles_l10[abbr]["gf"][-10:]
+            rec_ga = historial_goles_l10[abbr]["ga"][-10:]
+            if len(rec_gf) >= 4:
+                equipos[abbr]["recent_gf_pg"] = sum(rec_gf) / len(rec_gf)
+                equipos[abbr]["recent_ga_pg"] = sum(rec_ga) / len(rec_ga)
+            else:
+                equipos[abbr]["recent_gf_pg"] = equipos[abbr]["gf_pg"]
+                equipos[abbr]["recent_ga_pg"] = equipos[abbr]["ga_pg"]
 
-    dataset = {"equipos": equipos, "partidos": partidos_historicos}
+    dataset = {"equipos": equipos, "partidos": partidos_historicos, "es_playoffs": es_playoffs}
     if equipos:
-        set_cached("nhl_real_dataset_full_v6", dataset)
+        set_cached("nhl_real_dataset_full_v7", dataset)
     return dataset
 
 
 # =====================================================================
-# 2. NBA: PACE REAL, ORtg, DRtg, LESIONES (OUT) EN VIVO, ELO DINÁMICO Y B2B
+# 2. NBA: VENTANA MÓVIL L10, DETECCIÓN DE PLAYOFFS, PACE, ORtg/DRtg Y BAJAS
 # =====================================================================
 NBA_ESPN_TEAM_IDS = {
     "ATL": "1", "BOS": "2", "BKN": "17", "CHA": "30", "CHI": "4", "CLE": "5",
@@ -357,8 +407,8 @@ def _obtener_ppg_atleta_espn_nba(athlete_id: str) -> tuple:
 
 def _obtener_eficiencia_y_bajas_nba(team_id: str) -> dict:
     """
-    Calcula Pace real por partido (sin mezclar totales de temporada con promedios)
-    y detecta bajas oficiales (OUT) con su impacto ofensivo real en PPG.
+    Calcula Pace real por partido y detecta bajas oficiales (OUT / Doubtful)
+    con su impacto ofensivo real en PPG.
     """
     url = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/statistics"
     per_game_map = {}
@@ -413,7 +463,6 @@ def _obtener_eficiencia_y_bajas_nba(team_id: str) -> dict:
     efg_pct = ((fgm + 0.5 * tpm) / max(1.0, fga)) * 100.0
     ts_pct = (pts / max(1.0, 2.0 * (fga + 0.44 * fta))) * 100.0
 
-    # Reporte oficial de bajas NBA (OUT) en vivo desde ESPN
     ajuste_pts_bajas = 0.0
     bajas_nombres = []
     url_inj = f"https://site.api.espn.com/apis/site/v2/sports/basketball/nba/teams/{team_id}/injuries"
@@ -422,7 +471,9 @@ def _obtener_eficiencia_y_bajas_nba(team_id: str) -> dict:
         if r_inj.status_code == 200:
             for item in r_inj.json().get("injuries", []):
                 status = str(item.get("status", "")).lower()
-                if "out" not in status:
+                es_out = "out" in status
+                es_doubtful = "doubtful" in status
+                if not es_out and not es_doubtful:
                     continue
                 ath = item.get("athlete", {})
                 aid = str(ath.get("id", ""))
@@ -431,15 +482,16 @@ def _obtener_eficiencia_y_bajas_nba(team_id: str) -> dict:
                     continue
                 ppg_out, mpg_out = _obtener_ppg_atleta_espn_nba(aid)
                 if mpg_out >= 18.0 and ppg_out >= 9.0:
-                    # El suplente absorbe ~62% del volumen ofensivo; el impacto neto real sobre el total es ~38% del PPG del ausente
-                    impacto_neto = (ppg_out - 6.0) * 0.42
+                    factor_prob_ausencia = 1.0 if es_out else 0.75
+                    impacto_neto = (ppg_out - 6.0) * 0.42 * factor_prob_ausencia
                     if impacto_neto > 0:
                         ajuste_pts_bajas -= impacto_neto
-                    bajas_nombres.append(f"{nom} ({round(ppg_out, 1)}ppg OUT)")
+                    etiqueta = "OUT" if es_out else "DOUBT"
+                    bajas_nombres.append(f"{nom} ({round(ppg_out, 1)}ppg {etiqueta})")
     except Exception:
         pass
 
-    ajuste_pts_bajas = round(max(-11.0, ajuste_pts_bajas), 2)
+    ajuste_pts_bajas = round(max(-12.0, ajuste_pts_bajas), 2)
 
     return {
         "pace": round(pace, 2),
@@ -522,10 +574,17 @@ def _recolectar_partidos_nba(fechas: list) -> tuple:
         var_f = sum((x - pf_avg) ** 2 for x in d["pts_f"]) / gp
         std_f = max(9.5, var_f ** 0.5)
 
+        rec_f = d["pts_f"][-10:]
+        rec_a = d["pts_a"][-10:]
+        recent_pf = (sum(rec_f) / len(rec_f)) if rec_f else pf_avg
+        recent_pa = (sum(rec_a) / len(rec_a)) if rec_a else pa_avg
+
         equipos[abbr] = {
             "gp": gp,
             "pf_pg": pf_avg,
             "pa_pg": pa_avg,
+            "recent_pf_pg": recent_pf,
+            "recent_pa_pg": recent_pa,
             "win_pct": d["wins"] / gp,
             "std_pts": std_f,
             "home_pf_pg": (sum(d["home_f"]) / len(d["home_f"])) if d["home_f"] else pf_avg,
@@ -537,9 +596,11 @@ def _recolectar_partidos_nba(fechas: list) -> tuple:
 
 
 def get_nba_real_dataset():
-    cached = fetch_cached("nba_real_dataset_full_v7", ttl=2700)
+    cached = fetch_cached("nba_real_dataset_full_v8", ttl=2700)
     if cached:
         return cached
+
+    es_playoffs = detectar_etapa_liga_espn("basketball/nba")
 
     hoy = datetime.utcnow()
     ayer_str = (hoy - timedelta(days=1)).strftime("%Y%m%d")
@@ -552,7 +613,6 @@ def get_nba_real_dataset():
     eq_pasada, part_pasada = _recolectar_partidos_nba(fechas_pasada)
     eq_actual, part_actual = _recolectar_partidos_nba(fechas_actual)
 
-    # Prioriza temporada actual (rampa rápida de 22 juegos para que noviembre refleje los rosters actuales)
     equipos = _combinar_temporadas_dinamico(eq_pasada, eq_actual, juegos_full_temporada=82, rampa_pct=0.26, peso_min=0.35)
     partidos_historicos = part_pasada + part_actual
 
@@ -600,6 +660,8 @@ def get_nba_real_dataset():
         d["pace"] = pace
         d["ortg"] = round((d["pf_pg"] / pace) * 100.0, 2)
         d["drtg"] = round((d["pa_pg"] / pace) * 100.0, 2)
+        d["recent_ortg"] = round((d.get("recent_pf_pg", d["pf_pg"]) / pace) * 100.0, 2)
+        d["recent_drtg"] = round((d.get("recent_pa_pg", d["pa_pg"]) / pace) * 100.0, 2)
         d["home_ortg"] = round((d["home_pf_pg"] / pace) * 100.0, 2)
         d["home_drtg"] = round((d["home_pa_pg"] / pace) * 100.0, 2)
         d["road_ortg"] = round((d["road_pf_pg"] / pace) * 100.0, 2)
@@ -609,16 +671,16 @@ def get_nba_real_dataset():
         d["ajuste_pts_bajas"] = ef["ajuste_pts_bajas"]
         d["bajas_texto"] = ef["bajas_texto"]
         d["elo"] = round(elo_dinamico.get(abbr, 1500.0) + (ef["ajuste_pts_bajas"] * 12.0), 1)
-        d["jugo_ayer"] = (abbr in equipos_jugaron_ayer)
+        d["jugo_ayer"] = False if es_playoffs else (abbr in equipos_jugaron_ayer)
 
-    dataset = {"equipos": equipos, "partidos": partidos_historicos}
+    dataset = {"equipos": equipos, "partidos": partidos_historicos, "es_playoffs": es_playoffs}
     if equipos:
-        set_cached("nba_real_dataset_full_v7", dataset)
+        set_cached("nba_real_dataset_full_v8", dataset)
     return dataset
 
 
 # =====================================================================
-# 3. NFL: EFICIENCIA POR POSESIÓN, QB YPA, VOLUMEN JUGADAS, LESIONES Y ELO DINÁMICO
+# 3. NFL: DETECCIÓN DE PLAYOFFS, EFICIENCIA POR DRIVE, LESIONES Y ELO
 # =====================================================================
 NFL_ESPN_TEAM_IDS = {
     "ARI": "22", "ATL": "1", "BAL": "33", "BUF": "2", "CAR": "29", "CHI": "3",
@@ -698,13 +760,17 @@ def _obtener_stats_y_lesiones_nfl(team_id: str) -> dict:
     }
 
 
-def _recolectar_temporada_nfl(year: int, max_weeks: int) -> tuple:
+def _recolectar_temporada_nfl(year: int, max_weeks: int, es_playoffs: bool = False) -> tuple:
     equipos_raw = {}
     partidos = []
 
-    for week in range(1, max_weeks + 1):
+    consultas = [(2, w) for w in range(1, max_weeks + 1)]
+    if es_playoffs:
+        consultas.extend([(3, w) for w in range(1, 5)])
+
+    for s_type, week in consultas:
         try:
-            url_wk = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={year}&seasontype=2&week={week}"
+            url_wk = f"https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates={year}&seasontype={s_type}&week={week}"
             r = requests.get(url_wk, headers=HEADERS_API, timeout=5)
             if r.status_code != 200:
                 continue
@@ -783,15 +849,16 @@ def _recolectar_temporada_nfl(year: int, max_weeks: int) -> tuple:
 
 
 def get_nfl_real_dataset():
-    cached = fetch_cached("nfl_real_dataset_full_v6", ttl=3600)
+    cached = fetch_cached("nfl_real_dataset_full_v7", ttl=3600)
     if cached:
         return cached
 
+    es_playoffs = detectar_etapa_liga_espn("football/nfl")
     hoy = datetime.utcnow()
     anio_actual = hoy.year if hoy.month >= 8 else hoy.year - 1
 
-    eq_pasada, part_pasada = _recolectar_temporada_nfl(anio_actual - 1, max_weeks=18)
-    eq_actual, part_actual = _recolectar_temporada_nfl(anio_actual, max_weeks=18)
+    eq_pasada, part_pasada = _recolectar_temporada_nfl(anio_actual - 1, max_weeks=18, es_playoffs=False)
+    eq_actual, part_actual = _recolectar_temporada_nfl(anio_actual, max_weeks=18, es_playoffs=es_playoffs)
 
     equipos = _combinar_temporadas_dinamico(eq_pasada, eq_actual, juegos_full_temporada=17)
     partidos_historicos = part_pasada + part_actual
@@ -834,7 +901,7 @@ def get_nfl_real_dataset():
         d["bajas_texto"] = av["bajas_texto"]
         d["elo"] = round(elo_dinamico.get(abbr, 1500.0) * av["factor_salud"], 1)
 
-    dataset = {"equipos": equipos, "partidos": partidos_historicos}
+    dataset = {"equipos": equipos, "partidos": partidos_historicos, "es_playoffs": es_playoffs}
     if equipos:
-        set_cached("nfl_real_dataset_full_v6", dataset)
+        set_cached("nfl_real_dataset_full_v7", dataset)
     return dataset
