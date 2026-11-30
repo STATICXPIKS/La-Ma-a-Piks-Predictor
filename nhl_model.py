@@ -29,6 +29,20 @@ def poisson_pmf(k, lamb):
     return (math.exp(-lamb) * (lamb ** k)) / math.factorial(k)
 
 
+def _prob_implicita_sin_vig(cuota_a: float, cuota_b: float) -> tuple:
+    if cuota_a <= 1.01 or cuota_b <= 1.01:
+        return 0.5, 0.5
+    inv_a = 1.0 / cuota_a
+    inv_b = 1.0 / cuota_b
+    suma = inv_a + inv_b
+    return (inv_a / suma), (inv_b / suma)
+
+
+def _calibrar_contra_mercado(prob_modelo: float, prob_mercado: float, peso_modelo: float = 0.72) -> float:
+    prob_ajustada = (prob_modelo * peso_modelo) + (prob_mercado * (1.0 - peso_modelo))
+    return max(0.03, min(0.97, prob_ajustada))
+
+
 def _construir_features_nhl(s_loc: dict, s_vis: dict, media_liga_gf: float) -> list:
     diff_xg = ((s_loc["home_gf_pg"] - s_vis["road_ga_pg"]) - (s_vis["road_gf_pg"] - s_loc["home_ga_pg"])) / max(0.5, media_liga_gf)
     diff_tiros = (s_loc["sf_pg"] - s_vis["sf_pg"]) / 30.0
@@ -98,6 +112,7 @@ def simular_partido_nhl(
     dataset = get_nhl_real_dataset()
     equipos = dataset.get("equipos", {})
     partidos_hist = dataset.get("partidos", [])
+    es_playoffs = bool(dataset.get("es_playoffs", False))
 
     if equipos:
         media_liga_gf = sum(e["gf_pg"] for e in equipos.values()) / len(equipos)
@@ -108,6 +123,7 @@ def simular_partido_nhl(
 
     s_loc = equipos.get(abbr_loc, {
         "gp": 1, "gf_pg": media_liga_gf, "ga_pg": media_liga_gf, "win_pct": 0.5,
+        "recent_gf_pg": media_liga_gf, "recent_ga_pg": media_liga_gf,
         "home_gf_pg": media_liga_gf, "home_ga_pg": media_liga_gf,
         "road_gf_pg": media_liga_gf, "road_ga_pg": media_liga_gf,
         "sf_pg": 30.0, "sa_pg": 30.0, "pp_pct": 21.0, "pk_pct": 80.0,
@@ -115,18 +131,26 @@ def simular_partido_nhl(
     })
     s_vis = equipos.get(abbr_vis, {
         "gp": 1, "gf_pg": media_liga_gf, "ga_pg": media_liga_gf, "win_pct": 0.5,
+        "recent_gf_pg": media_liga_gf, "recent_ga_pg": media_liga_gf,
         "home_gf_pg": media_liga_gf, "home_ga_pg": media_liga_gf,
         "road_gf_pg": media_liga_gf, "road_ga_pg": media_liga_gf,
         "sf_pg": 30.0, "sa_pg": 30.0, "pp_pct": 21.0, "pk_pct": 80.0,
         "sv_pct": media_liga_sv, "l10_pct": 0.5, "elo": 1500.0
     })
 
-    # 1. Base xG ponderando splits reales Casa/Visita + temporada
-    xg_off_loc = (s_loc["home_gf_pg"] * 0.60) + (s_loc["gf_pg"] * 0.40)
-    xg_def_vis = (s_vis["road_ga_pg"] * 0.60) + (s_vis["ga_pg"] * 0.40)
+    # 1. Base xG ponderando splits Casa/Visita + Temporada + Forma Reciente L10
+    w_rec = 0.45 if es_playoffs else 0.30
+    off_base_loc = (s_loc.get("recent_gf_pg", s_loc["gf_pg"]) * w_rec) + (s_loc["gf_pg"] * (1.0 - w_rec))
+    def_base_loc = (s_loc.get("recent_ga_pg", s_loc["ga_pg"]) * w_rec) + (s_loc["ga_pg"] * (1.0 - w_rec))
 
-    xg_off_vis = (s_vis["road_gf_pg"] * 0.60) + (s_vis["gf_pg"] * 0.40)
-    xg_def_loc = (s_loc["home_ga_pg"] * 0.60) + (s_loc["ga_pg"] * 0.40)
+    off_base_vis = (s_vis.get("recent_gf_pg", s_vis["gf_pg"]) * w_rec) + (s_vis["gf_pg"] * (1.0 - w_rec))
+    def_base_vis = (s_vis.get("recent_ga_pg", s_vis["ga_pg"]) * w_rec) + (s_vis["ga_pg"] * (1.0 - w_rec))
+
+    xg_off_loc = (s_loc["home_gf_pg"] * 0.50) + (off_base_loc * 0.50)
+    xg_def_vis = (s_vis["road_ga_pg"] * 0.50) + (def_base_vis * 0.50)
+
+    xg_off_vis = (s_vis["road_gf_pg"] * 0.50) + (off_base_vis * 0.50)
+    xg_def_loc = (s_loc["home_ga_pg"] * 0.50) + (def_base_loc * 0.50)
 
     # 2. Factor real de Porteros (SV% rival vs media real de la liga)
     sv_factor_vis = (1.0 - s_vis["sv_pct"]) / max(0.05, (1.0 - media_liga_sv))
@@ -140,9 +164,10 @@ def simular_partido_nhl(
     tiros_factor_loc = (s_loc["sf_pg"] / max(15.0, s_vis["sa_pg"])) ** 0.25
     tiros_factor_vis = (s_vis["sf_pg"] / max(15.0, s_loc["sa_pg"])) ** 0.25
 
-    # 5. Lambda final (Expected Goals)
-    lambda_loc = round(((xg_off_loc * xg_def_vis) / max(0.5, media_liga_gf)) * (sv_factor_vis ** 0.5) * pp_pk_loc * tiros_factor_loc, 2)
-    lambda_vis = round(((xg_off_vis * xg_def_loc) / max(0.5, media_liga_gf)) * (sv_factor_loc ** 0.5) * pp_pk_vis * tiros_factor_vis, 2)
+    # 5. Lambda final (Expected Goals) con ajuste natural de Playoffs (juegos más cerrados y menos penaltis)
+    factor_etapa_goles = 0.92 if es_playoffs else 1.0
+    lambda_loc = round(((xg_off_loc * xg_def_vis) / max(0.5, media_liga_gf)) * (sv_factor_vis ** 0.5) * pp_pk_loc * tiros_factor_loc * factor_etapa_goles, 2)
+    lambda_vis = round(((xg_off_vis * xg_def_loc) / max(0.5, media_liga_gf)) * (sv_factor_loc ** 0.5) * pp_pk_vis * tiros_factor_vis * factor_etapa_goles, 2)
     total_esperado = round(lambda_loc + lambda_vis, 2)
 
     # 6. Probabilidad XGBoost entrenada con partidos históricos reales
@@ -154,7 +179,7 @@ def simular_partido_nhl(
         prob_xgb_loc = 0.5
 
     # 7. Simulación Monte Carlo (25,000 iteraciones) con Poisson Modificado + Empty-Net
-    seed_str = f"{abbr_loc}_{abbr_vis}_{l_total}_{l_pl_loc}_{l_pl_vis}"
+    seed_str = f"{abbr_loc}_{abbr_vis}_{l_total}_{l_pl_loc}_{l_pl_vis}_{es_playoffs}"
     seed_int = int(hashlib.md5(seed_str.encode()).hexdigest(), 16) % (10**8)
     rng = random.Random(seed_int)
 
@@ -169,7 +194,6 @@ def simular_partido_nhl(
         g_loc = rng.choices(range(14), weights=pesos_loc)[0]
         g_vis = rng.choices(range(14), weights=pesos_vis)[0]
 
-        # Factor Empty-Net real (portería vacía en último minuto)
         diferencia = g_loc - g_vis
         if diferencia == 1:
             if rng.random() < 0.36:
@@ -213,15 +237,32 @@ def simular_partido_nhl(
             overs += 0.5
             unders += 0.5
 
+    # 8. Calibración Bayesiana contra el mercado (controla falsos +EV en underdogs largos y porteros suplentes)
     sim_ml_loc = wins_loc / iteraciones
-    prob_ml_loc_final = (sim_ml_loc * 0.70) + (prob_xgb_loc * 0.30)
+    raw_ml_loc = (sim_ml_loc * 0.70) + (prob_xgb_loc * 0.30)
+    mkt_ml_loc, mkt_ml_vis = _prob_implicita_sin_vig(c_ml_loc, c_ml_vis)
+    cal_ml_loc = _calibrar_contra_mercado(raw_ml_loc, mkt_ml_loc, peso_modelo=0.72)
 
-    prob_ml_loc = round(prob_ml_loc_final * 100, 1)
-    prob_ml_vis = round((1.0 - prob_ml_loc_final) * 100, 1)
-    prob_pl_loc = round((covers_pl_loc / iteraciones) * 100, 1)
-    prob_pl_vis = round((covers_pl_vis / iteraciones) * 100, 1)
-    prob_over   = round((overs / iteraciones) * 100, 1)
-    prob_under  = round((unders / iteraciones) * 100, 1)
+    raw_pl_loc = covers_pl_loc / iteraciones
+    raw_pl_vis = covers_pl_vis / iteraciones
+    mkt_pl_loc, mkt_pl_vis = _prob_implicita_sin_vig(c_pl_loc, c_pl_vis)
+    cal_pl_loc = _calibrar_contra_mercado(raw_pl_loc, mkt_pl_loc, peso_modelo=0.72)
+    cal_pl_vis = _calibrar_contra_mercado(raw_pl_vis, mkt_pl_vis, peso_modelo=0.72)
+
+    raw_over = overs / iteraciones
+    raw_under = unders / iteraciones
+    mkt_over, mkt_under = _prob_implicita_sin_vig(c_over, c_under)
+    cal_over = _calibrar_contra_mercado(raw_over, mkt_over, peso_modelo=0.74)
+    cal_under = _calibrar_contra_mercado(raw_under, mkt_under, peso_modelo=0.74)
+
+    prob_ml_loc = round(cal_ml_loc * 100, 1)
+    prob_ml_vis = round((1.0 - cal_ml_loc) * 100, 1)
+    prob_pl_loc = round(cal_pl_loc * 100, 1)
+    prob_pl_vis = round(cal_pl_vis * 100, 1)
+    prob_over   = round(cal_over * 100, 1)
+    prob_under  = round(cal_under * 100, 1)
+
+    etapa_txt = "MODO PLAYOFFS 🏆" if es_playoffs else "Temp. Regular (L10 Adaptativo)"
 
     return {
         "equipo_local_abbr": abbr_loc,
@@ -235,8 +276,8 @@ def simular_partido_nhl(
         "total_over": {"linea": l_total, "prob": prob_over},
         "total_under": {"linea": l_total, "prob": prob_under},
         "resumen_explicado": (
-            f"FROST-IA Full (25k Monte Carlo): Poisson+xG + SV% Porteros ({round(s_loc['sv_pct']*100,1)}%/{round(s_vis['sv_pct']*100,1)}%) "
+            f"FROST-IA [{etapa_txt}] (25k MC + Bayes Mercado): Poisson+xG + SV% Porteros ({round(s_loc['sv_pct']*100,1)}%/{round(s_vis['sv_pct']*100,1)}%) "
             f"+ PP%/PK% ({round(s_loc['pp_pct'],1)}%/{round(s_vis['pp_pct'],1)}%) + Tiros ({round(s_loc['sf_pg'],1)}/{round(s_vis['sf_pg'],1)}) "
-            f"+ Elo Dinámico ({s_loc.get('elo',1500)}/{s_vis.get('elo',1500)}) + XGBoost ({len(partidos_hist)} juegos reales). Proy: {total_esperado} goles."
+            f"+ Elo ({s_loc.get('elo',1500)}/{s_vis.get('elo',1500)}) + XGBoost ({len(partidos_hist)} juegos). Proy: {total_esperado} goles."
         )
     }
